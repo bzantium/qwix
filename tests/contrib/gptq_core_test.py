@@ -83,6 +83,33 @@ class GptqCoreTest(parameterized.TestCase):
     logging.info("matmul loss rtn: %s vs. gptq: %s", mse_rtn, mse_gptq)
     self.assertGreater(mse_rtn, mse_gptq)
 
+  def test_quantize_weight_bfloat16(self):
+    """GPTQ accepts bfloat16 weights and returns a scale in the weight dtype."""
+    w = jax.nn.initializers.lecun_normal()(
+        jax.random.key(0), (64, 128), jnp.float32
+    )
+    x = jax.random.t(jax.random.key(1), 5, (128, 256), jnp.float32)
+    h = gptq_core.compute_hessian(x)
+    how = qarray.HowToQuantize(
+        qtype=jnp.int4, channelwise_axes=[0], tiled_axes={1: 32}
+    )
+
+    w_bf16, _ = gptq_core.quantize_weight(w.astype(jnp.bfloat16), h, how)
+    w_f32, _ = gptq_core.quantize_weight(w, h, how)
+
+    self.assertEqual(w_bf16.scale.dtype, jnp.bfloat16)
+    self.assertEqual(w_bf16.qvalue.shape, (64, 128))
+
+    # The bfloat16 path keeps GPTQ's gain: its output loss is close to the
+    # float32 path and clearly below round-to-nearest.
+    w_rtn = qarray.quantize(w, how)
+    loss = lambda q: float(jnp.sum(
+        (w @ x - qarray.dequantize(q).astype(jnp.float32) @ x) ** 2))
+    loss_bf16, loss_f32, loss_rtn = loss(w_bf16), loss(w_f32), loss(w_rtn)
+    logging.info("bf16=%f f32=%f rtn=%f", loss_bf16, loss_f32, loss_rtn)
+    self.assertLess(loss_bf16, 0.9 * loss_rtn)
+    self.assertLess(abs(loss_bf16 - loss_f32), 0.05 * loss_f32)
+
   def test_quantize_weight_defaults_to_per_channel(self):
     """Test GPTQ produces valid QArray when columns isn't divisible by rows."""
     # Shape where columns (453) is not divisible by rows (256), ensures
